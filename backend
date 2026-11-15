@@ -1,0 +1,395 @@
+import csv
+import json
+import os
+from abc import ABC, abstractmethod
+from datetime import datetime
+
+baseDir = os.path.dirname(os.path.abspath(__file__))
+export_FILE = os.path.join(BASE_DIR, "exported_transactions.csv")
+audit_FILE = os.path.join(BASE_DIR, "audit_log.txt")
+
+class InvalidTransactionError(Exception):
+    pass
+
+class FileLoadError(Exception):
+    pass
+
+class ExportError(Exception):
+    pass
+
+class Transaction(ABC):
+    TYPE_NAME = "Unknown"
+
+    def __init__(self, city, date, time, amount, status):
+        self.city = city
+        self.date = date
+        self.time = time
+        self.amount = amount
+        self.status = status
+
+    @property
+    def city(self):
+        return self._city
+
+    @city.setter
+    def city(self, value):
+        if type(value) != str or value.strip() == "":
+            raise InvalidTransactionError("City must be text")
+        self._city = value.strip()
+
+    @property
+    def date(self):
+        return self._date
+
+    @date.setter
+    def date(self, value):
+        try:
+            parsed = datetime.strptime(value.strip(), "%Y-%m-%d")
+            self._date = parsed.strftime("%Y-%m-%d")
+        except ValueError:
+            raise InvalidTransactionError("Bad date format")
+
+    @property
+    def time(self):
+        return self._time
+
+    @time.setter
+    def time(self, value):
+        try:
+            parsed = datetime.strptime(value.strip(), "%H:%M:%S")
+            self._time = parsed.strftime("%H:%M:%S")
+        except ValueError:
+            try:
+                parsed = datetime.strptime(value.strip(), "%H:%M")
+                self._time = parsed.strftime("%H:%M:%S")
+            except ValueError:
+                raise InvalidTransactionError("Bad time format")
+
+    @property
+    def amount(self):
+        return self._amount
+
+    @amount.setter
+    def amount(self, value):
+        cleaned = str(value).replace("$", "").replace("Rs", "").replace(",", "").strip()
+        try:
+            number = float(cleaned)
+        except ValueError:
+            raise InvalidTransactionError("Amount must be a number")
+
+        if number <= 0:
+            raise InvalidTransactionError("Amount has to be more than zero")
+        self._amount = number
+
+    @property
+    def status(self):
+        return self._status
+
+    @status.setter
+    def status(self, value):
+        if type(value) != str or value.strip() == "":
+            raise InvalidTransactionError("Status must be text")
+        self._status = value.strip()
+
+    @property
+    def type_name(self):
+        return self.TYPE_NAME
+
+    @abstractmethod
+    def get_net_impact(self):
+        pass
+
+    def to_row(self):
+        return [self.city, self.date, self.time, self.type_name, f"{self.amount:.2f}", self.status]
+
+class CreditTransaction(Transaction):
+    TYPE_NAME = "Credit"
+
+    def __init__(self, city, date, time, amount, status):
+        super().__init__(city, date, time, amount, status)
+
+    def get_net_impact(self):
+        res = +self.amount
+        if res <= 0:
+            raise InvalidTransactionError("Credit impact must be positive")
+        return res
+
+class DebitTransaction(Transaction):
+    TYPE_NAME = "Debit"
+
+    def __init__(self, city, date, time, amount, status):
+        super().__init__(city, date, time, amount, status)
+
+    def get_net_impact(self):
+        res = -self.amount
+        if res >= 0:
+            raise InvalidTransactionError("Debit impact must be negative")
+        return res
+
+class FileLoader(ABC):
+    def __init__(self):
+        self.skipped_rows = 0
+
+    @abstractmethod
+    def parse_file(self, filepath):
+        pass
+
+    @abstractmethod
+    def read_raw_rows(self, filepath):
+        pass
+
+    def normalise_row(self, raw):
+        return {str(k).strip().lower(): v for k, v in raw.items()}
+
+    def create_transaction(self, row):
+        t_type = str(row.get("type", "")).strip().lower()
+        if t_type == "credit":
+            return CreditTransaction(row.get("city"), row.get("date"), row.get("time"), row.get("amount"), row.get("status"))
+        elif t_type == "debit":
+            return DebitTransaction(row.get("city"), row.get("date"), row.get("time"), row.get("amount"), row.get("status"))
+        else:
+            raise InvalidTransactionError("Invalid type")
+
+    def process_rows(self, rows):
+        txs = []
+        for r in rows:
+            try:
+                txs.append(self.create_transaction(r))
+            except Exception:
+                self.skipped_rows += 1
+        return txs
+
+class CSVLoader(FileLoader):
+    def read_raw_rows(self, filepath):
+        self.skipped_rows = 0
+        rows = []
+        try:
+            with open(filepath, newline="", encoding="utf-8-sig") as f:
+                reader = csv.DictReader(f)
+                for raw in reader:
+                    try:
+                        row = self.normalise_row(raw)
+                        rows.append(row)
+                    except Exception:
+                        self.skipped_rows += 1
+        except Exception as e:
+            raise FileLoadError(str(e))
+        return rows
+
+    def parse_file(self, filepath):
+        return self.process_rows(self.read_raw_rows(filepath))
+
+class JSONLoader(FileLoader):
+    def read_raw_rows(self, filepath):
+        self.skipped_rows = 0
+        rows = []
+        try:
+            with open(filepath, encoding="utf-8-sig") as f:
+                data = json.load(f)
+        except Exception as e:
+            raise FileLoadError(str(e))
+
+        if type(data) == dict:
+            data = data.get("transactions", [])
+        
+        for item in data:
+            try:
+                row = self.normalise_row(item)
+                rows.append(row)
+            except Exception:
+                self.skipped_rows += 1
+        return rows
+
+    def parse_file(self, filepath):
+        return self.process_rows(self.read_raw_rows(filepath))
+
+def get_loader(filepath):
+    if filepath.endswith(".csv"):
+        return CSVLoader()
+    elif filepath.endswith(".json"):
+        return JSONLoader()
+    raise FileLoadError("Only .csv or .json allowed")
+
+    class IngestionQueue:
+    def __init__(self):
+        self.items = []
+
+    def enqueue(self, item):
+        self.items.append(item)
+
+    def dequeue(self):
+        return self.items.pop(0)
+
+    def is_empty(self):
+        return len(self.items) == 0
+
+class FilterHistoryStack:
+    def __init__(self):
+        self.items = []
+
+    def push(self, state):
+        self.items.append(state)
+
+    def pop(self):
+        return self.items.pop()
+
+    def is_empty(self):
+        return len(self.items) == 0
+
+class AuditNode:
+    def __init__(self, record):
+        self.record = record
+        self.next = None
+
+class ExportAuditLinkedList:
+    def __init__(self):
+        self.head = None
+        self.tail = None
+
+    def append(self, record):
+        node = AuditNode(record)
+        if self.head is None:
+            self.head = node
+            self.tail = node
+        else:
+            self.tail.next = node
+            self.tail = node
+
+def write_log(self, filepath):
+
+        with open(filepath, "w") as f:
+            f.write("FinPay Audit Log\n")
+       
+            f.write("Timestamp | Action | Records | Net Amount\n")
+  
+            
+            curr = self.head
+            while curr is not None:
+                t, a, r, n = curr.record   
+            
+                f.write(f"{t} | {a} | {r} | {n}\n")
+                
+                curr = curr.next
+                
+class FinPayEngine:
+    ALL = "All"
+    DEFAULT_FILTER = (ALL, ALL, ALL, ALL)
+
+    def __init__(self):
+        self.queue = IngestionQueue()
+        self.transactions = []
+        self.filtered = []
+        
+        self.unique_cities = set()
+        self.unique_dates = set()
+        self.unique_times = set()
+        
+        self.history = FilterHistoryStack()
+        self.audit_log = ExportAuditLinkedList()
+        self.current_filter = self.DEFAULT_FILTER
+        self.skipped = 0
+
+    def load_file(self, filepath):
+        loader = get_loader(filepath)
+        raw = loader.read_raw_rows(filepath)
+
+        for r in raw:
+            self.queue.enqueue(r)
+
+        valid = []
+        skip_count = loader.skipped_rows
+        
+        while not self.queue.is_empty():
+            r = self.queue.dequeue()
+            try:
+                valid.append(loader.create_transaction(r))
+            except Exception:
+                skip_count += 1
+
+        self.transactions = valid
+        self.skipped = skip_count
+        
+
+        self.unique_cities.clear()
+        self.unique_dates.clear()
+        self.unique_times.clear()
+        for t in self.transactions:
+            self.unique_cities.add(t.city)
+            self.unique_dates.add(t.date)
+            self.unique_times.add(t.time[:2] + ":00")
+
+        self.history = FilterHistoryStack()
+        self.current_filter = self.DEFAULT_FILTER
+        self.update_filtered()
+        self.log_action("LOAD")
+        return len(valid), skip_count
+
+    def get_cities(self):
+        return [self.ALL] + sorted(self.unique_cities)
+
+    def get_dates(self):
+        return [self.ALL] + sorted(self.unique_dates)
+
+    def get_times(self):
+        return [self.ALL] + sorted(self.unique_times)
+
+    def get_types(self):
+        return [self.ALL, "Credit", "Debit"]
+
+    def apply_filters(self, city, date, hour, t_type):
+        self.history.push(self.current_filter)
+        self.current_filter = (city, date, hour, t_type)
+        self.update_filtered()
+        self.log_action("FILTER")
+    def revert_filter(self):
+        if self.history.is_empty():
+            return None
+        self.current_filter = self.history.pop()
+        self.update_filtered()
+        self.log_action("REVERT")
+        return self.current_filter
+    def clear_filters(self):
+        if self.current_filter != self.DEFAULT_FILTER:
+            self.history.push(self.current_filter)
+            self.current_filter = self.DEFAULT_FILTER
+            self.update_filtered()
+            self.log_action("CLEAR")
+    def update_filtered(self):
+        c, d, h, t = self.current_filter
+        res = []
+        for tx in self.transactions:
+            if c != self.ALL and tx.city != c: continue
+            if d != self.ALL and tx.date != d: continue
+            if h != self.ALL and tx.time[:2] != h[:2]: continue
+            if t != self.ALL and tx.type_name != t: continue
+            res.append(tx)
+        
+        if len(res) > len(self.transactions):
+            raise InvalidTransactionError("Filter logic error")
+        self.filtered = res
+
+    def get_net_total(self):
+        total = 0.0
+        for tx in self.filtered:
+            total += tx.get_net_impact()
+        return total
+    def export(self):
+        if len(self.filtered) == 0:
+            raise ExportError("Nothing to export")
+
+        self.log_action("EXPORT")
+        
+        try:
+            with open(EXPORT_FILE, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(["City", "Date", "Time", "Type", "Amount", "Status"])
+                for tx in self.filtered:
+                    writer.writerow(tx.to_row())
+            self.audit_log.write_log(AUDIT_FILE)
+        except Exception as e:
+            raise ExportError(str(e))
+
+    def log_action(self, action):
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        record = (ts, action, len(self.filtered), self.get_net_total())
+        self.audit_log.append(record)
