@@ -3,27 +3,134 @@ from tkinter import ttk, filedialog, messagebox
 import csv
 import json
 import os
+from datetime import datetime
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXPORT_FILE = os.path.join(BASE_DIR, "exported_transactions.csv")
+AUDIT_FILE = os.path.join(BASE_DIR, "audit_log.txt")
+
+
+class FinPayEngine:
+    def __init__(self):
+        self.transactions = []
+        self.filtered = []
+        self.unique_cities = set()
+        self.unique_dates = set()
+        self.skipped_count = 0
+        self.filter_history = []
+        self.current_filters = {"City": "All", "Date": "All", "Time": "All", "Type": "All"}
+
+    def load_file(self, filepath):
+        self.transactions = []
+        self.unique_cities = set()
+        self.unique_dates = set()
+        self.skipped_count = 0
+        self.filter_history = []
+        raw_data = []
+
+     
+        if filepath.endswith('.csv'):
+            with open(filepath, 'r', encoding='utf-8') as f:
+                reader = csv.DictReader(f)
+                raw_data = list(reader)
+        elif filepath.endswith('.json'):
+            with open(filepath, 'r', encoding='utf-8') as f:
+                raw_data = json.load(f)
+        else:
+            raise ValueError("Unsupported file format.")
+
+
+        for row in raw_data:
+            try:
+               
+                float(row["Amount"])
+                datetime.strptime(row["Date"].strip(), "%Y-%m-%d")
+                
+                self.transactions.append(row)
+                self.unique_cities.add(row["City"])
+                self.unique_dates.add(row["Date"])
+            except ValueError:
+                self.skipped_count += 1
+                self.log_audit(f"Skipped invalid row: {row}")
+
+        self.filtered = self.transactions.copy()
+
+    def get_time_period(self, time_str):
+        try:
+            hour = int(time_str.split(":")[0])
+            if hour < 12: return "Morning"
+            elif hour < 17: return "Afternoon"
+            else: return "Evening"
+        except:
+            return "All"
+
+    def apply_filters(self, city, date, time_period, tx_type):
+     
+        self.filter_history.append(self.current_filters.copy())
+        
+        self.current_filters = {"City": city, "Date": date, "Time": time_period, "Type": tx_type}
+        self.filtered = []
+
+        for t in self.transactions:
+            match_city = (city == "All" or t["City"] == city)
+            match_date = (date == "All" or t["Date"] == date)
+            match_type = (tx_type == "All" or t["Type"] == tx_type)
+            match_time = (time_period == "All" or self.get_time_period(t["Time"]) == time_period)
+
+            if match_city and match_date and match_type and match_time:
+                self.filtered.append(t)
+
+    def clear_filters(self):
+        self.filter_history.append(self.current_filters.copy())
+        self.current_filters = {"City": "All", "Date": "All", "Time": "All", "Type": "All"}
+        self.filtered = self.transactions.copy()
+
+    def revert_filter(self):
+        if not self.filter_history:
+            return False
+        self.current_filters = self.filter_history.pop()
+        self.apply_filters(**{"city": self.current_filters["City"], 
+                              "date": self.current_filters["Date"], 
+                              "time_period": self.current_filters["Time"], 
+                              "tx_type": self.current_filters["Type"]})
+        self.filter_history.pop() 
+        return True
+
+    def export(self):
+        if not self.filtered:
+            return False
+        with open(EXPORT_FILE, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=["City", "Date", "Time", "Type", "Amount", "Status"])
+            writer.writeheader()
+            writer.writerows(self.filtered)
+        self.log_audit(f"Exported {len(self.filtered)} records successfully.")
+        return True
+
+    def log_audit(self, message):
+        with open(AUDIT_FILE, 'a', encoding='utf-8') as f:
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            f.write(f"[{timestamp}] {message}\n")
+
 
 class FinPayApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("FinPay - Transaction Manager")
-        self.geometry("800x600")
+        self.geometry("950x600")
         
         style = ttk.Style(self)
         style.theme_use('clam')
 
-        self.transaction_data = [] 
-        
+        self.engine = FinPayEngine()
+
+        self.status_bar = ttk.Label(self, text="Ready", relief="sunken", anchor="w")
+        self.status_bar.pack(side="bottom", fill="x")
+
         container = tk.Frame(self)
         container.pack(side="top", fill="both", expand=True)
         container.grid_rowconfigure(0, weight=1)
         container.grid_columnconfigure(0, weight=1)
-
         self.frames = {}
         for F in (WelcomeScreen, UploadScreen, DashboardScreen):
             page_name = F.__name__
@@ -34,11 +141,11 @@ class FinPayApp(tk.Tk):
         self.show_frame("WelcomeScreen")
 
     def show_frame(self, page_name):
-        frame = self.frames[page_name]
-        frame.tkraise()
+        self.frames[page_name].tkraise()
 
-        if page_name == "DashboardScreen":
-            frame.refresh_table(self.transaction_data)
+    def set_status(self, text):
+        self.status_bar.config(text=text)
+
 
 class WelcomeScreen(tk.Frame):
     def __init__(self, parent, controller):
@@ -48,157 +155,180 @@ class WelcomeScreen(tk.Frame):
         self.grid_rowconfigure(3, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
-        ttk.Label(self, text="Welcome to FinPay", font=("Helvetica", 24, "bold")).grid(row=1, column=0, pady=10)
-        ttk.Label(self, text="Internal Finance Department Portal", font=("Helvetica", 14)).grid(row=2, column=0, pady=10)
-        ttk.Button(self, text="Get Started", command=lambda: controller.show_frame("UploadScreen")).grid(row=3, column=0, sticky="n", pady=20)
+        ttk.Label(self, text="Welcome to FinPay - Transaction Manager", font=("Helvetica", 18, "bold")).grid(row=1, column=0, pady=10)
+        ttk.Label(self, text="Internal Finance Department Portal", font=("Helvetica", 12), foreground="gray").grid(row=2, column=0, pady=5)
+        ttk.Button(self, text="Get Started", command=self.go_to_upload).grid(row=3, column=0, sticky="n", pady=20)
+
+    def go_to_upload(self):
+        self.controller.set_status("Waiting for file selection")
+        self.controller.show_frame("UploadScreen")
+
 
 class UploadScreen(tk.Frame):
     def __init__(self, parent, controller):
         super().__init__(parent)
         self.controller = controller
-        self.filepath = None
+        self.filepath = ""
 
-        self.grid_rowconfigure(0, weight=1)
-        self.grid_rowconfigure(3, weight=1)
-        self.grid_columnconfigure(0, weight=1)
-
-        ttk.Label(self, text="Load Transaction Data", font=("Helvetica", 18, "bold")).grid(row=0, column=0, pady=20, sticky="s")
-
-        upload_frame = ttk.LabelFrame(self, text="File Upload", padding=40)
-        upload_frame.grid(row=1, column=0, pady=20)
-
-        ttk.Label(upload_frame, text="Browse to select a file.\nSupported formats: .csv, .json only.").pack(pady=10)
+        ttk.Label(self, text="Load Transaction Data", font=("Helvetica", 18, "bold")).pack(anchor="w", padx=20, pady=(20, 10))
         
-        self.lbl_filename = ttk.Label(upload_frame, text="No file selected", foreground="gray")
-        self.lbl_filename.pack(pady=5)
-        ttk.Button(upload_frame, text="Browse File", command=self.browse_file).pack(pady=10)
+        file_frame = ttk.LabelFrame(self, text="Transaction File", padding=15)
+        file_frame.pack(fill="x", padx=20)
+        ttk.Label(file_frame, text="Browse to select a file. Supported formats: .csv, .json only.").pack(anchor="w", pady=5)
 
-        btn_frame = ttk.Frame(self)
-        btn_frame.grid(row=2, column=0, pady=20)
+        self.entry_file = ttk.Entry(file_frame)
+        self.entry_file.insert(0, "No file selected.")
+        self.entry_file.config(state="readonly")
+        self.entry_file.pack(fill="x", pady=5)
+        btn_frame = ttk.Frame(file_frame)
+        btn_frame.pack(anchor="w", pady=5)
 
-        ttk.Button(btn_frame, text="Back", command=lambda: controller.show_frame("WelcomeScreen")).grid(row=0, column=0, padx=10)
-        
-  
-        self.btn_load = ttk.Button(btn_frame, text="Load Data", state="disabled", command=self.load_file_data)
-        self.btn_load.grid(row=0, column=1, padx=10)
+        ttk.Button(btn_frame, text="Browse File", command=self.browse_file).pack(side="left")
+        self.btn_load = ttk.Button(btn_frame, text="Load Data", command=self.load_data, state="disabled")
+        self.btn_load.pack(side="left", padx=10)
+        ttk.Button(btn_frame, text="Back", command=lambda: controller.show_frame("WelcomeScreen")).pack(side="left")
 
     def browse_file(self):
         filename = filedialog.askopenfilename(
             title="Select Transaction File",
-            filetypes=(("CSV Files", "*.csv"), ("JSON Files", "*.json"), ("All Files", "*.*"))
+            filetypes=(("Data Files", "*.csv *.json"), ("All Files", "*.*"))
         )
         if filename:
             self.filepath = filename
-            self.lbl_filename.config(text=filename.split("/")[-1])
-            self.btn_load.config(state="normal") 
+            self.entry_file.config(state="normal")
+            self.entry_file.delete(0, tk.END)
+            self.entry_file.insert(0, filename)
+            self.entry_file.config(state="readonly")
+            self.btn_load.config(state="normal")
+            self.controller.set_status("File selected: " + filename.split("/")[-1])
 
-    def load_file_data(self):
+    def load_data(self):
         try:
-            parsed_data = []
-            if self.filepath.endswith('.csv'):
-                with open(self.filepath, 'r', encoding='utf-8') as f:
-                    reader = csv.DictReader(f)
-                    for row in reader:
-                        parsed_data.append(row)
-            elif self.filepath.endswith('.json'):
-                with open(self.filepath, 'r', encoding='utf-8') as f:
-                    parsed_data = json.load(f)
-            
-            
-            self.controller.transaction_data = parsed_data
-            self.controller.show_frame("DashboardScreen")
+            self.controller.engine.load_file(self.filepath)
         except Exception as e:
-            messagebox.showerror("Error", f"Failed to load file:\n{e}")
+            messagebox.showerror("Error", f"Could not load file:\n{str(e)}")
+            return
+
+        engine = self.controller.engine
+        msg = f"{len(engine.transactions)} transactions loaded.\n{engine.skipped_count} invalid rows skipped."
+        messagebox.showinfo("Data Loaded", msg)
+        self.controller.set_status("Data loaded successfully")
+        self.controller.frames["DashboardScreen"].setup_dashboard()
+        self.controller.show_frame("DashboardScreen")
+
 
 class DashboardScreen(tk.Frame):
     def __init__(self, parent, controller):
         super().__init__(parent)
         self.controller = controller
 
-        filter_frame = ttk.Frame(self, padding=10)
+        ttk.Label(self, text="Transaction Dashboard", font=("Helvetica", 18, "bold")).pack(anchor="w", padx=20, pady=(15, 5))
+
+        filter_frame = ttk.Frame(self, padding=(20, 5))
         filter_frame.pack(side="top", fill="x")
 
-        ttk.Label(filter_frame, text="Filter by:").pack(side="left", padx=5)
+        ttk.Label(filter_frame, text="Filter by:").grid(row=1, column=0, padx=(0, 10))
 
-        ttk.Label(filter_frame, text="Date:").pack(side="left", padx=5)
-        self.cb_date = ttk.Combobox(filter_frame, values=["All", "2026-10-18", "2026-10-19"], state="readonly", width=12)
-        self.cb_date.current(0)
-        self.cb_date.pack(side="left", padx=5)
+        ttk.Label(filter_frame, text="City").grid(row=0, column=1, sticky="w")
+        self.cb_city = ttk.Combobox(filter_frame, values=["All"], state="readonly", width=12)
+        self.cb_city.grid(row=1, column=1, padx=5)
 
-        ttk.Label(filter_frame, text="Type:").pack(side="left", padx=5)
-        self.cb_type = ttk.Combobox(filter_frame, values=["All", "Credit", "Debit"], state="readonly", width=10)
-        self.cb_type.current(0)
-        self.cb_type.pack(side="left", padx=5)
+        ttk.Label(filter_frame, text="Date").grid(row=0, column=2, sticky="w")
+        self.cb_date = ttk.Combobox(filter_frame, values=["All"], state="readonly", width=12)
+        self.cb_date.grid(row=1, column=2, padx=5)
 
-        ttk.Button(filter_frame, text="Apply Filters", command=self.apply_filters).pack(side="left", padx=15)
-        ttk.Button(filter_frame, text="Clear Filters", command=self.clear_filters).pack(side="left", padx=5)
-        ttk.Button(filter_frame, text="Back to Upload", command=lambda: controller.show_frame("UploadScreen")).pack(side="right", padx=5)
+        ttk.Label(filter_frame, text="Time").grid(row=0, column=3, sticky="w")
+        self.cb_time = ttk.Combobox(filter_frame, values=["All", "Morning", "Afternoon", "Evening"], state="readonly", width=10)
+        self.cb_time.grid(row=1, column=3, padx=5)
 
+        ttk.Label(filter_frame, text="Type").grid(row=0, column=4, sticky="w")
+        self.cb_type = ttk.Combobox(filter_frame, values=["All", "Credit", "Debit"], state="readonly", width=8)
+        self.cb_type.grid(row=1, column=4, padx=5)
+
+        ttk.Button(filter_frame, text="Apply Filters", command=self.apply_filters).grid(row=1, column=5, padx=(15, 5))
+        ttk.Button(filter_frame, text="Clear Filters", command=self.clear_filters).grid(row=1, column=6, padx=5)
+        ttk.Button(filter_frame, text="Revert Last Filter", command=self.revert_filter).grid(row=1, column=7, padx=5)
+
+   
         columns = ("City", "Date", "Time", "Type", "Amount", "Status")
         self.tree = ttk.Treeview(self, columns=columns, show="headings", height=15)
-
         for col in columns:
             self.tree.heading(col, text=col)
-            self.tree.column(col, width=100, anchor="center")
+            self.tree.column(col, width=120, anchor="center")
+        self.tree.pack(side="top", fill="both", expand=True, padx=20, pady=10)
 
-        self.tree.pack(side="top", fill="both", expand=True, padx=10, pady=10)
-        
         scrollbar = ttk.Scrollbar(self.tree, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscroll=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
 
-        bottom_frame = ttk.Frame(self, padding=10)
+        bottom_frame = ttk.Frame(self, padding=20)
         bottom_frame.pack(side="bottom", fill="x")
 
         self.lbl_total = ttk.Label(bottom_frame, text="Total Records: 0")
         self.lbl_total.pack(side="left")
-        
-        ttk.Button(bottom_frame, text="Export CSV", command=self.export_data).pack(side="right")
 
-    def refresh_table(self, data_to_show):
-  
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-    
-        for row in data_to_show:
-            values = (row.get("City"), row.get("Date"), row.get("Time"), 
-                      row.get("Type"), row.get("Amount"), row.get("Status"))
-            self.tree.insert("", tk.END, values=values)
-            
-        self.lbl_total.config(text=f"Total Records: {len(data_to_show)}")
+        ttk.Button(bottom_frame, text="Export CSV", command=self.export_data).pack(side="right")
+        ttk.Button(bottom_frame, text="Back to Upload", command=lambda: controller.show_frame("UploadScreen")).pack(side="right", padx=10)
+
+    def setup_dashboard(self):
+        engine = self.controller.engine
+        self.cb_city.config(values=["All"] + sorted(list(engine.unique_cities)))
+        self.cb_date.config(values=["All"] + sorted(list(engine.unique_dates)))
+        self.set_dropdowns_to_all()
+        self.refresh_table()
+
+    def set_dropdowns_to_all(self):
+        self.cb_city.set("All")
+        self.cb_date.set("All")
+        self.cb_time.set("All")
+        self.cb_type.set("All")
+
+    def refresh_table(self):
+        engine = self.controller.engine
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+
+        for t in engine.filtered:
+        
+            formatted_amount = f"Rs. {float(t['Amount']):,.2f}"
+            self.tree.insert("", tk.END, values=(t["City"], t["Date"], t["Time"], t["Type"], formatted_amount, t["Status"]))
+
+        self.lbl_total.config(text=f"Total Records: {len(engine.transactions)}   |   Showing: {len(engine.filtered)}")
 
     def apply_filters(self):
-        selected_date = self.cb_date.get()
-        selected_type = self.cb_type.get()
-        
-        filtered_data = []
-        for row in self.controller.transaction_data:
-            match_date = (selected_date == "All" or row.get("Date") == selected_date)
-            match_type = (selected_type == "All" or row.get("Type") == selected_type)
-            
-            if match_date and match_type:
-                filtered_data.append(row)
-                
-        self.refresh_table(filtered_data)
+        self.controller.engine.apply_filters(
+            self.cb_city.get(), self.cb_date.get(), 
+            self.cb_time.get(), self.cb_type.get()
+        )
+        self.refresh_table()
+        self.controller.set_status("Filters applied")
 
     def clear_filters(self):
-        self.cb_date.current(0)
-        self.cb_type.current(0)
-        self.refresh_table(self.controller.transaction_data)
+        self.controller.engine.clear_filters()
+        self.set_dropdowns_to_all()
+        self.refresh_table()
+        self.controller.set_status("Filters cleared")
+
+    def revert_filter(self):
+        if not self.controller.engine.revert_filter():
+            messagebox.showinfo("Revert", "No previous filter to go back to.")
+            return
+        
+        filters = self.controller.engine.current_filters
+        self.cb_city.set(filters["City"])
+        self.cb_date.set(filters["Date"])
+        self.cb_time.set(filters["Time"])
+        self.cb_type.set(filters["Type"])
+        
+        self.refresh_table()
+        self.controller.set_status("Reverted to previous filter")
 
     def export_data(self):
-        if not self.controller.transaction_data:
-            messagebox.showwarning("Warning", "No data to export!")
-            return
-            
-        try:
-            with open(EXPORT_FILE, 'w', newline='', encoding='utf-8') as f:
-                writer = csv.DictWriter(f, fieldnames=["City", "Date", "Time", "Type", "Amount", "Status"])
-                writer.writeheader()
-                writer.writerows(self.controller.transaction_data)
-            messagebox.showinfo("Success", f"Data exported successfully to:\n{EXPORT_FILE}")
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to export data:\n{e}")
+        if self.controller.engine.export():
+            messagebox.showinfo("Export Successful", f"Saved transactions to:\n{EXPORT_FILE}\n\nAudit log updated.")
+            self.controller.set_status("Data exported successfully")
+        else:
+            messagebox.showwarning("Export Failed", "No data to export.")
 
 if __name__ == "__main__":
     app = FinPayApp()
